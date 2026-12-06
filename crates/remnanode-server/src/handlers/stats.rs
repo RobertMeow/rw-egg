@@ -76,7 +76,9 @@ pub async fn get_users_stats(
     Json(serde_json::json!({"response": {"users": users}}))
 }
 
-pub async fn get_system_stats(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn get_system_stats(State(state): State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
     let mut xray = state.xray.write().await;
     let xray_info = match xray.stats_client.as_mut() {
         Some(client) => {
@@ -105,6 +107,23 @@ pub async fn get_system_stats(State(state): State<AppState>) -> Json<serde_json:
             None
         }
     };
+
+    // Upstream fails with A010/500 when xray's sys stats are unavailable; the
+    // panel relies on that to notice xray is down and send `xray/start`.
+    let Some(xray_info) = xray_info else {
+        drop(xray);
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "path": "/node/stats/get-system-stats",
+                "message": "Failed to get system stats",
+                "errorCode": "A010",
+            })),
+        )
+            .into_response();
+    };
+    drop(xray);
 
     let reports_count = {
         let plugins = state.plugins.read().await;
@@ -141,6 +160,7 @@ pub async fn get_system_stats(State(state): State<AppState>) -> Json<serde_json:
             }
         }
     }))
+    .into_response()
 }
 
 pub async fn get_inbound_stats(

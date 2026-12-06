@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Rust rewrite of [remnanode](https://github.com/remnawave/node) v2.7.0, designed for Pterodactyl game panel nodes. Single statically-linked binary replaces the original Docker/Node.js/supervisord stack.
+Rust rewrite of [remnanode](https://github.com/remnawave/node) v3.4.4 (contract-synced with upstream tag `3.4.4`), designed for Pterodactyl game panel nodes. Single statically-linked binary replaces the original Docker/Node.js/supervisord stack.
 
 ## Workspace Layout
 
@@ -32,7 +32,7 @@ crates/
 8. Start **internal server** (Unix socket) — xray fetches config via `GET /internal/get-config`
 9. Auto-start xray from persisted state if available (`/home/container/runtime/state/node-state.json`)
 10. Start **TLS API server** (localhost) — panel communication with JWT auth
-11. Start **SNI multiplexer** (public `NODE_PORT`) — routes: TLS connections whose SNI matches `API_DOMAIN` → API, everything else → xray
+11. Start **SNI multiplexer** (public `NODE_PORT`) — routes: TLS connections whose SNI matches the **derived API SNI** (HKDF of SECRET_KEY's jwtPublicKey+caCertPem, `remnanode_config::sni::derive_sni`, logged at startup) or `API_DOMAIN` → API, everything else → xray
 
 ### Xray Management (remnanode-xray)
 
@@ -40,7 +40,7 @@ crates/
 - gRPC clients (HandlerService, StatsService, RouterService) connect over **plaintext localhost** to the API inbound (`127.0.0.1:XTLS_API_PORT`)
 - Config persistence: panel config, hashes and torrent-blocker state are saved to `/home/container/runtime/state/node-state.json` so xray auto-starts after a Pterodactyl restart
 - `statsUserOnline` is enabled only when the container has `CAP_NET_ADMIN`
-- User traffic stats use `QueryStats` (compatible with Xray-core up to v26.3.27); `GetUsersStats` is not used because it is absent from current Xray-core releases
+- User traffic stats use `QueryStats` (verified against Xray-core v26.10.31 protos); `GetUsersStats` is not used because it is absent from current Xray-core releases
 - Graceful shutdown: SIGTERM → 10s timeout → SIGKILL
 
 ### Server Routes (remnanode-server)
@@ -48,7 +48,8 @@ crates/
 - `GET /internal/get-config` — returns xray JSON config
 - `POST /internal/webhook` — xray events (torrent detection)
 - `POST /node/*` — JWT-authenticated panel API (start/stop xray, user CRUD, stats, plugins)
-- `POST /block-ip`, `/unblock-ip` — vision endpoints
+- `POST /node/stats/get-geocheck` — runs `runtime/bin/geocheck` (downloaded + sha256-verified from `remnawave/geocheck` releases on first use)
+- Removed upstream in 3.x and here: vision `/block-ip`/`/unblock-ip`, `handler/get-inbound-users(-count)`
 
 ### Traffic Stats & Online Detection
 
@@ -111,12 +112,16 @@ Pterodactyl runs `cargo run --release`, which compiles the tiny wrapper (seconds
 |----------|----------|---------|-------------|
 | `NODE_PORT` | Yes | — | Public port (mux listens here) |
 | `SECRET_KEY` | Yes | — | Base64 JSON: `{ca, cert, key, panel_cert}` |
-| `API_DOMAIN` | Yes | — | Panel API domain (for TLS SNI) |
+| `API_DOMAIN` | No | — | Legacy panel API domain (extra SNI routed to the API; the derived SNI always is) |
 | `XTLS_API_PORT` | No | `61000` | Internal Xray API inbound port (localhost only) |
 | `XRAY_PROXY_PORT` | No | `61001` | Internal xray listen port |
-| `XRAY_CORE_VERSION` | No | `v26.3.27` | Xray-core release to download |
+| `XRAY_CORE_VERSION` | No | `v26.10.31` | Xray-core release to download |
 | `DISABLE_HASHED_SET_CHECK` | No | `false` | Skip hash-based config change detection |
 | `CF_TOKEN` | Only if a Hysteria inbound is configured | — | Cloudflare API token (`Zone:DNS:Edit`) for acme.sh's `dns_cf` DNS-01 plugin, used to issue the Hysteria2 Let's Encrypt cert |
+
+### Plugins (`remnanode-plugins`)
+
+Torrent-blocker settings (`enabled`, `includeRuleTags`, `rulePlacement`, `webhookUrl`) come from `/node/plugin/sync` (plugin state), **not** the `xray/start` body — same as upstream. A change to the xray-affecting part restarts xray from the persisted panel config. `preStart.cleanupSockets` (removes stale unix sockets, trailing-segment wildcards) runs before every xray start; `postStart.webhook` fires `service.core_started` with `internals.metadata` after a successful start.
 
 ## Updating from Upstream
 

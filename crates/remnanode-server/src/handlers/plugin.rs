@@ -35,25 +35,47 @@ pub async fn sync(
 
     let plugin = parsed.get("plugin");
 
-    if plugin.is_none() || plugin.unwrap().is_null() {
-        tracing::info!("Plugin sync: clearing all plugins");
+    let (before, after) = {
         let mut plugins = state.plugins.write().await;
-        plugins.torrent_blocker.enabled = false;
-        plugins.torrent_blocker.include_rule_tags.clear();
-        return Json(serde_json::json!({"response": {"accepted": true}}));
+        let before = plugins.torrent_blocker.xray_state();
+
+        match plugin.filter(|p| !p.is_null()) {
+            None => {
+                tracing::info!("Plugin sync: clearing all plugins");
+                plugins.reset();
+            }
+            Some(plugin_obj) => {
+                let config = plugin_obj.get("config").cloned().unwrap_or(serde_json::json!({}));
+                let uuid = plugin_obj.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+                let name = plugin_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                tracing::info!("Plugin sync: name={name}");
+                plugins.sync(&config);
+                tracing::info!(
+                    "Plugin sync done: torrent_blocker.enabled={}, rule_position={}, pre_start={}, post_start={}",
+                    plugins.torrent_blocker.enabled,
+                    plugins.torrent_blocker.rule_position,
+                    plugins.pre_start.enabled,
+                    plugins.post_start.enabled,
+                );
+                plugins.config_hash = Some(uuid.to_string());
+            }
+        }
+        (before, plugins.torrent_blocker.xray_state())
+    };
+
+    // Torrent-blocker settings are baked into the xray config; upstream stops
+    // xray so the panel restarts it. We rebuild from the persisted panel config
+    // directly so the change applies even without a panel round-trip.
+    let xray_running = state.xray.read().await.process.is_some();
+    if before != after && xray_running {
+        tracing::info!("Torrent blocker settings changed; restarting xray");
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::handlers::xray::auto_start_from_persistence(state).await {
+                tracing::error!("Failed to restart xray after plugin sync: {e}");
+            }
+        });
     }
-
-    let plugin_obj = plugin.unwrap();
-    let config = plugin_obj.get("config").cloned().unwrap_or(serde_json::json!({}));
-    let _uuid = plugin_obj.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
-    let name = plugin_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-
-    tracing::info!("Plugin sync: name={name}");
-
-    let mut plugins = state.plugins.write().await;
-    plugins.sync(&config);
-
-    tracing::info!("Plugin sync done: torrent_blocker.enabled={}", plugins.torrent_blocker.enabled);
 
     Json(serde_json::json!({"response": {"accepted": true}}))
 }

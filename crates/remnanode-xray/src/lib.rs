@@ -324,7 +324,7 @@ pub async fn ensure_xray_binary() -> Result<(), String> {
         "Xray-linux-64"
     };
 
-    let version = std::env::var("XRAY_CORE_VERSION").unwrap_or_else(|_| "v26.3.27".to_string());
+    let version = std::env::var("XRAY_CORE_VERSION").unwrap_or_else(|_| "v26.10.31".to_string());
     let url = format!(
         "https://github.com/XTLS/Xray-core/releases/download/{version}/{arch}.zip"
     );

@@ -247,53 +247,6 @@ pub async fn remove_users(
     }
 }
 
-pub async fn get_inbound_users(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Json<serde_json::Value> {
-    let body = parse_body(&body);
-    let tag = body.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut xray = state.xray.write().await;
-
-    let users: Vec<serde_json::Value> = match xray.handler_client.as_mut() {
-        Some(client) => match client.get_inbound_users(&tag).await {
-            Ok(list) => list
-                .into_iter()
-                .map(|u| {
-                    serde_json::json!({
-                        "username": u.email,
-                        "email": u.email,
-                        "level": u.level,
-                    })
-                })
-                .collect(),
-            Err(e) => {
-                tracing::warn!("Failed to get inbound users for {tag}: {e}");
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    };
-
-    Json(serde_json::json!({"response": {"users": users}}))
-}
-
-pub async fn get_inbound_users_count(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Json<serde_json::Value> {
-    let body = parse_body(&body);
-    let tag = body.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut xray = state.xray.write().await;
-    match xray.handler_client.as_mut() {
-        Some(client) => match client.get_inbound_users_count(&tag).await {
-            Ok(count) => Json(serde_json::json!({"response": {"count": count}})),
-            Err(_) => Json(serde_json::json!({"response": {"count": 0}})),
-        },
-        None => Json(serde_json::json!({"response": {"count": 0}})),
-    }
-}
-
 pub async fn drop_users_connections(
     State(_state): State<AppState>,
     _body: axum::body::Bytes,

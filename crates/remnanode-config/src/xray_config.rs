@@ -9,6 +9,7 @@ pub fn generate_api_config(
     mtls: &MtlsCerts,
     torrent_blocker_enabled: bool,
     torrent_include_tags: &std::collections::HashSet<String>,
+    torrent_rule_position: u32,
     internal_socket_path: &str,
     internal_token: &str,
 ) -> serde_json::Value {
@@ -68,6 +69,7 @@ pub fn generate_api_config(
                         );
                     }
                 } else {
+                    fix_reality_self_loop(obj, node_port);
                     // Redirect all other non-API (TCP) inbounds to the
                     // internal proxy port for the mux to forward to.
                     obj.insert("listen".to_string(), serde_json::json!("127.0.0.1"));
@@ -115,9 +117,16 @@ pub fn generate_api_config(
         "outboundTag": "REMNAWAVE_API"
     });
 
+    // Panel rules targeting the API outbound are dropped: only the node's own
+    // API rule (above) may route to it.
     let mut rules = vec![api_routing_rule];
     if let Some(existing_rules) = config.pointer("/routing/rules").and_then(|v| v.as_array()) {
-        rules.extend(existing_rules.clone());
+        rules.extend(
+            existing_rules
+                .iter()
+                .filter(|r| r.get("outboundTag").and_then(|v| v.as_str()) != Some("REMNAWAVE_API"))
+                .cloned(),
+        );
     }
 
     // Torrent blocker
@@ -134,7 +143,8 @@ pub fn generate_api_config(
             }));
         }
 
-        // Add torrent routing rule at position 1
+        // Insert after the API rule, offset by `rulePlacement` (clamped to the
+        // number of panel rules), matching upstream `resolveRuleIndex`.
         let torrent_rule = serde_json::json!({
             "protocol": ["bittorrent"],
             "outboundTag": "RW_TB_OUTBOUND_BLOCK",
@@ -144,11 +154,8 @@ pub fn generate_api_config(
             }
         });
 
-        if rules.len() > 1 {
-            rules.insert(1, torrent_rule);
-        } else {
-            rules.push(torrent_rule);
-        }
+        let user_rules = rules.len() - 1;
+        rules.insert(1 + (torrent_rule_position as usize).min(user_rules), torrent_rule);
 
         // Inject webhooks into matching rule tags
         for rule in &mut rules {
@@ -190,4 +197,66 @@ fn build_api_inbound(port: u16, _mtls: &MtlsCerts) -> serde_json::Value {
             "address": "127.0.0.1"
         }
     })
+}
+
+/// A REALITY `target`/`dest` pointing at our own public port makes xray proxy
+/// every unauthenticated connection back into the mux, which hands it to xray
+/// again: an unbounded connection loop that exhausts memory within seconds.
+/// Rewrite such a target to a known-good external TLS 1.3 site (the same host's
+/// :443 is not usable: the node host serves no TLS there and hairpin NAT fails)
+/// and log loudly so the panel config gets fixed.
+const SELF_LOOP_FALLBACK_TARGET: &str = "www.apple.com:443";
+
+fn fix_reality_self_loop(inbound: &mut serde_json::Map<String, serde_json::Value>, node_port: u16) {
+    let Some(reality) = inbound
+        .get_mut("streamSettings")
+        .and_then(|s| s.get_mut("realitySettings"))
+        .and_then(|r| r.as_object_mut())
+    else {
+        return;
+    };
+    let key = if reality.contains_key("target") { "target" } else { "dest" };
+    let Some(target) = reality
+        .get(key)
+        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|p| p.to_string())))
+    else {
+        return;
+    };
+
+    let port = match target.rsplit_once(':') {
+        Some((_, p)) => p.parse::<u16>().ok(),
+        None => target.parse::<u16>().ok(),
+    };
+    if port != Some(node_port) {
+        return;
+    }
+
+    let fixed = SELF_LOOP_FALLBACK_TARGET.to_string();
+    tracing::error!(
+        "REALITY {key} \"{target}\" points at this node's own port {node_port}, which loops \
+         unauthenticated connections through the mux back into xray and exhausts memory. \
+         Using \"{fixed}\" instead; set target to an external TLS 1.3 site in the panel and make \
+         clients' serverName one of that site's names (e.g. target www.apple.com:443, serverName www.apple.com)."
+    );
+    reality.insert(key.to_string(), serde_json::json!(fixed));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_self_loop_target() {
+        let mut inbound = serde_json::json!({
+            "streamSettings": {"realitySettings": {"target": "node.example.com:20098"}}
+        });
+        fix_reality_self_loop(inbound.as_object_mut().unwrap(), 20098);
+        assert_eq!(inbound["streamSettings"]["realitySettings"]["target"], SELF_LOOP_FALLBACK_TARGET);
+
+        let mut ok = serde_json::json!({
+            "streamSettings": {"realitySettings": {"target": "node.example.com:443"}}
+        });
+        fix_reality_self_loop(ok.as_object_mut().unwrap(), 20098);
+        assert_eq!(ok["streamSettings"]["realitySettings"]["target"], "node.example.com:443");
+    }
 }

@@ -83,6 +83,128 @@ fn parse_body(body: &Bytes) -> serde_json::Value {
     serde_json::json!({})
 }
 
+/// `(enabled, includeRuleTags, rulePosition)` from a torrent-blocker state
+/// object as produced by `TorrentBlockerState::xray_state`.
+fn torrent_args(v: &serde_json::Value) -> (bool, std::collections::HashSet<String>, u32) {
+    let enabled = v.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tags = v
+        .get("includeRuleTags")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let position = v.get("rulePosition").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    (enabled, tags, position)
+}
+
+/// Pre-start plugin: remove stale unix sockets listed in the plugin config.
+/// Patterns support a trailing-segment `*` / `?` wildcard (e.g. `/tmp/*.sock`).
+async fn run_pre_start(state: &AppState) {
+    let files = {
+        let plugins = state.plugins.read().await;
+        let ps = &plugins.pre_start;
+        if !ps.enabled || !ps.cleanup_sockets || ps.cleanup_socket_files.is_empty() {
+            return;
+        }
+        ps.cleanup_socket_files.clone()
+    };
+
+    let mut removed = 0usize;
+    for pattern in &files {
+        for path in expand_socket_pattern(pattern) {
+            use std::os::unix::fs::FileTypeExt;
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_socket() => match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        tracing::info!("[PRE-START] Cleanup Sockets: removed stale socket \"{}\"", path.display());
+                        removed += 1;
+                    }
+                    Err(e) => tracing::warn!("[PRE-START] Cleanup Sockets: failed to remove \"{}\": {e}", path.display()),
+                },
+                _ => {}
+            }
+        }
+    }
+    tracing::info!("[PRE-START] Cleanup Sockets: {removed} stale socket(s) removed.");
+}
+
+fn expand_socket_pattern(pattern: &str) -> Vec<std::path::PathBuf> {
+    let path = std::path::Path::new(pattern);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return vec![path.to_path_buf()];
+    };
+    if !name.contains(['*', '?']) {
+        return vec![path.to_path_buf()];
+    }
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().is_some_and(|n| wildcard_match(name, n)))
+        .map(|e| e.path())
+        .take(256)
+        .collect()
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Post-start plugin: fire-and-forget `service.core_started` webhook.
+async fn run_post_start(state: &AppState, metadata: Option<serde_json::Value>) {
+    let url = {
+        let plugins = state.plugins.read().await;
+        if !plugins.post_start.enabled {
+            return;
+        }
+        match plugins.post_start.webhook_url.clone() {
+            Some(u) => u,
+            None => return,
+        }
+    };
+    let payload = serde_json::json!({
+        "scope": "service",
+        "event": "service.core_started",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "metadata": metadata.unwrap_or_else(|| serde_json::json!({})),
+    });
+    crate::webhook::send(url, payload, "[POST-START]");
+}
+
+fn start_response(state: &AppState, is_started: bool, error: Option<String>) -> Json<serde_json::Value> {
+    let system = crate::system_stats::collect_system_snapshot();
+    Json(serde_json::json!({
+        "response": {
+            "isStarted": is_started,
+            "version": if is_started { xray_version(&state.env) } else { None },
+            "error": error,
+            "nodeInformation": {
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "system": system
+        }
+    }))
+}
+
 pub async fn start(
     State(state): State<AppState>,
     body: Bytes,
@@ -94,16 +216,13 @@ pub async fn start(
         .cloned()
         .unwrap_or(serde_json::json!({}));
 
-    let is_torrent_blocker_enabled = body.get("torrentBlockerState")
-        .and_then(|v| v.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    // Upstream takes torrent-blocker settings from the synced plugin state,
+    // not from the start request body.
+    let torrent_state = state.plugins.read().await.torrent_blocker.xray_state();
+    let (is_torrent_blocker_enabled, torrent_include_tags, torrent_rule_position) =
+        torrent_args(&torrent_state);
 
-    let torrent_include_tags: std::collections::HashSet<String> = body.get("torrentBlockerState")
-        .and_then(|v| v.get("includeRuleTags"))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let metadata = body.pointer("/internals/metadata").cloned();
 
     let force_restart = body.get("internals")
         .and_then(|v| v.get("forceRestart"))
@@ -123,6 +242,7 @@ pub async fn start(
         &mtls,
         is_torrent_blocker_enabled,
         &torrent_include_tags,
+        torrent_rule_position,
         &state.internal.socket_path,
         &state.internal.token,
     );
@@ -142,6 +262,8 @@ pub async fn start(
 
         if force_restart {
             tracing::warn!("Force restart requested");
+            true
+        } else if state.env.disable_hashed_set_check {
             true
         } else if xray.process.is_none() || xray.stats_client.is_none() {
             tracing::info!("Xray is not online - restart required");
@@ -164,24 +286,13 @@ pub async fn start(
 
     if !should_restart {
         tracing::info!("Xray Core configuration is up-to-date - no restart required");
-        let system = crate::system_stats::collect_system_snapshot();
-        return Json(serde_json::json!({
-            "response": {
-                "isStarted": true,
-                "version": xray_version(&state.env),
-                "error": null,
-                "nodeInformation": {
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "system": system
-            }
-        }));
+        return start_response(&state, true, None);
     }
 
     // Persist panel state so we can recover after a Pterodactyl restart.
     let persisted = remnanode_config::persistence::PersistedNodeState {
         panel_config: xray_config.clone(),
-        torrent_blocker_state: body.get("torrentBlockerState").cloned().unwrap_or(serde_json::json!({})),
+        torrent_blocker_state: torrent_state.clone(),
         hashes: hashes.clone(),
         saved_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -195,6 +306,8 @@ pub async fn start(
         xray.config = Some(full_config);
     }
 
+    run_pre_start(&state).await;
+
     if let Err(e) = remnanode_xray::XrayState::start_and_connect(
         state.xray.clone(),
         &state.internal.socket_path,
@@ -202,26 +315,15 @@ pub async fn start(
         state.env.xtls_api_port,
         state.mtls_certs.clone(),
     ).await {
-        return Json(serde_json::json!({
-            "response": { "message": e }
-        }));
+        tracing::error!("Xray failed to start: {e}");
+        return start_response(&state, false, Some(e));
     }
 
     tracing::info!("Xray started successfully");
 
-    let system = crate::system_stats::collect_system_snapshot();
+    run_post_start(&state, metadata).await;
 
-    Json(serde_json::json!({
-        "response": {
-            "isStarted": true,
-            "version": xray_version(&state.env),
-            "error": null,
-            "nodeInformation": {
-                "version": env!("CARGO_PKG_VERSION")
-            },
-            "system": system
-        }
-    }))
+    start_response(&state, true, None)
 }
 
 pub async fn stop(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -263,18 +365,18 @@ pub async fn auto_start_from_persistence(state: AppState) -> Result<(), String> 
 
     ensure_hysteria_cert(&state.env, &persisted.panel_config).await;
 
-    let is_torrent_blocker_enabled = persisted
-        .torrent_blocker_state
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let torrent_include_tags: std::collections::HashSet<String> = persisted
-        .torrent_blocker_state
-        .get("includeRuleTags")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    // Before the panel's first plugin sync (i.e. right after boot) fall back to
+    // the persisted torrent-blocker settings; afterwards the live plugin state wins.
+    let torrent_state = {
+        let plugins = state.plugins.read().await;
+        if plugins.config_hash.is_some() {
+            plugins.torrent_blocker.xray_state()
+        } else {
+            persisted.torrent_blocker_state.clone()
+        }
+    };
+    let (is_torrent_blocker_enabled, torrent_include_tags, torrent_rule_position) =
+        torrent_args(&torrent_state);
 
     let full_config = remnanode_config::xray_config::generate_api_config(
         &persisted.panel_config,
@@ -284,9 +386,21 @@ pub async fn auto_start_from_persistence(state: AppState) -> Result<(), String> 
         &state.mtls_certs,
         is_torrent_blocker_enabled,
         &torrent_include_tags,
+        torrent_rule_position,
         &state.internal.socket_path,
         &state.internal.token,
     );
+
+    if torrent_state != persisted.torrent_blocker_state {
+        let updated = remnanode_config::persistence::PersistedNodeState {
+            torrent_blocker_state: torrent_state,
+            saved_at: chrono::Utc::now().to_rfc3339(),
+            ..persisted.clone()
+        };
+        if let Err(e) = updated.save().await {
+            tracing::warn!("Failed to persist node state: {e}");
+        }
+    }
 
     {
         let mut xray = state.xray.write().await;
@@ -294,13 +408,18 @@ pub async fn auto_start_from_persistence(state: AppState) -> Result<(), String> 
         xray.config = Some(full_config);
     }
 
+    run_pre_start(&state).await;
+
     remnanode_xray::XrayState::start_and_connect(
         state.xray.clone(),
         &state.internal.socket_path,
         &state.internal.token,
         state.env.xtls_api_port,
         state.mtls_certs.clone(),
-    ).await
+    ).await?;
+
+    run_post_start(&state, None).await;
+    Ok(())
 }
 
 /// Daily background check for Hysteria certificate renewal. acme.sh itself

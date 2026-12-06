@@ -1,3 +1,35 @@
+/// What the first bytes of a connection look like.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientHello {
+    /// Not enough bytes yet to decide.
+    Incomplete,
+    /// Not a TLS ClientHello (e.g. plain VLESS/HTTP).
+    NotTls,
+    /// A complete ClientHello, with its SNI if present.
+    Tls(Option<String>),
+}
+
+pub fn inspect(buf: &[u8]) -> ClientHello {
+    if buf.is_empty() {
+        return ClientHello::Incomplete;
+    }
+    // Handshake record (0x16) with TLS major version 3.
+    if buf[0] != 0x16 || (buf.len() >= 2 && buf[1] != 0x03) {
+        return ClientHello::NotTls;
+    }
+    if buf.len() < 6 {
+        return ClientHello::Incomplete;
+    }
+    if buf[5] != 0x01 {
+        return ClientHello::NotTls;
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + record_len {
+        return ClientHello::Incomplete;
+    }
+    ClientHello::Tls(parse_sni(buf))
+}
+
 /// Parse SNI hostname from a raw TLS ClientHello buffer.
 /// Returns None if the buffer is too short or SNI extension is not found.
 pub fn parse_sni(buf: &[u8]) -> Option<String> {
@@ -111,6 +143,21 @@ mod tests {
     #[test]
     fn test_parse_sni_no_data() {
         assert_eq!(parse_sni(&[]), None);
+    }
+
+    #[test]
+    fn test_inspect() {
+        assert_eq!(inspect(&[]), ClientHello::Incomplete);
+        assert_eq!(inspect(b"GET / HTTP/1.1"), ClientHello::NotTls);
+        assert_eq!(inspect(&[0x16, 0x03, 0x01, 0x00]), ClientHello::Incomplete);
+        // Minimal ClientHello record without extensions.
+        let mut hello = vec![0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+        hello.extend([0u8; 32]); // random
+        hello.extend([0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x00]);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend((hello.len() as u16).to_be_bytes());
+        rec.extend(hello);
+        assert_eq!(inspect(&rec), ClientHello::Tls(None));
     }
 
     #[test]

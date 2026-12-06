@@ -2,6 +2,7 @@ pub mod acme;
 pub mod certs;
 pub mod persistence;
 pub mod secret;
+pub mod sni;
 pub mod xray_config;
 
 use serde::{Deserialize, Serialize};
@@ -45,7 +46,7 @@ impl EnvConfig {
             .map_err(|e| format!("Invalid XRAY_PROXY_PORT: {e}"))?;
 
         let xray_core_version = std::env::var("XRAY_CORE_VERSION")
-            .unwrap_or_else(|_| "v26.3.27".to_string());
+            .unwrap_or_else(|_| "v26.10.31".to_string());
 
         let disable_hashed_set_check = std::env::var("DISABLE_HASHED_SET_CHECK")
             .unwrap_or_else(|_| "false".to_string())

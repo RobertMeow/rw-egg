@@ -20,10 +20,6 @@ async fn main() {
         }
     };
 
-    if env.api_domain.is_none() {
-        tracing::warn!("API_DOMAIN is not set; SNI-based API routing is disabled");
-    }
-
     tracing::info!(
         "Configured: port={}, api_domain={}",
         env.node_port,
@@ -43,6 +39,13 @@ async fn main() {
     };
 
     let mtls_certs = remnanode_config::generate_mtls_certs();
+
+    // Node >= 3.x: the panel reaches the API using a hostname derived from
+    // SECRET_KEY. Route both it and the legacy API_DOMAIN (if set) to the API.
+    let derived_sni = remnanode_config::sni::derive_sni(&secret.ca_cert_pem, &secret.jwt_public_key);
+    tracing::info!("Derived API SNI: {derived_sni}");
+    let mut api_snis = vec![derived_sni];
+    api_snis.extend(env.api_domain.clone());
 
     // Download xray binary if not present
     if let Err(e) = remnanode_xray::ensure_xray_binary().await {
@@ -71,6 +74,8 @@ async fn main() {
     // across xray restarts, so it is safe to spawn before xray auto-starts.
     let traffic = remnanode_server::traffic::spawn_traffic_accumulator(state.clone());
     let state = state.with_traffic(traffic);
+
+    spawn_memory_monitor(state.clone());
 
     // Build the axum router
     let app = remnanode_server::build_router(state.clone());
@@ -111,7 +116,7 @@ async fn main() {
     // Start the SNI-based multiplexer on the public port
     if let Err(e) = remnanode_mux::run_multiplexer(
         env.node_port,
-        env.api_domain.clone(),
+        api_snis,
         env.xray_proxy_port,
         api_port,
     )
@@ -120,4 +125,32 @@ async fn main() {
         tracing::error!("Multiplexer failed: {e}");
         std::process::exit(1);
     }
+}
+
+/// Every 30s log RSS of this process and of xray, plus open mux connections,
+/// so memory growth can be attributed to the right process.
+fn spawn_memory_monitor(state: remnanode_server::AppState) {
+    fn rss_kb(pid: &str) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+    }
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let xray_pid = state.xray.read().await.process.as_ref().and_then(|c| c.id());
+            let node = rss_kb("self").unwrap_or(0);
+            let xray = xray_pid.and_then(|p| rss_kb(&p.to_string())).unwrap_or(0);
+            tracing::info!(
+                "[MEM] node RSS {} MB, xray RSS {} MB, mux open connections {}",
+                node / 1024,
+                xray / 1024,
+                remnanode_mux::proxy::OPEN_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    });
 }
